@@ -1,0 +1,230 @@
+# Pipeline CI/CD GitLab pour FootDB
+# Base de données de séries temporelles - Milestone 1
+
+# Image Docker officielle Go
+image: golang:1.23-alpine
+
+# Variables globales
+variables:
+  # Configuration Go
+  GO111MODULE: "on"
+  CGO_ENABLED: "0"
+  GOOS: linux
+  GOARCH: amd64
+
+  # Nom du binaire
+  BINARY_NAME: footdb-server
+
+  # Configuration de cache
+  GOPATH: $CI_PROJECT_DIR/.go
+
+# Cache pour accélérer les builds
+cache:
+  key: ${CI_COMMIT_REF_SLUG}
+  paths:
+    - .go/pkg/mod/
+    - vendor/
+
+# Stages de la pipeline
+stages:
+  - prepare
+  - lint
+  - test
+  - build
+  - deploy
+
+# Template pour jobs Go
+.go-job:
+  before_script:
+    - apk add --no-cache make git curl
+    - go version
+    - go env
+
+#############################################
+# STAGE: PREPARE
+#############################################
+
+download-dependencies:
+  extends: .go-job
+  stage: prepare
+  script:
+    - echo "📦 Downloading Go dependencies..."
+    - go mod download
+    - go mod verify
+    - go mod tidy
+  artifacts:
+    paths:
+      - go.mod
+      - go.sum
+    expire_in: 1 hour
+
+#############################################
+# STAGE: LINT
+#############################################
+
+format-check:
+  extends: .go-job
+  stage: lint
+  script:
+    - echo "🔍 Checking code formatting..."
+    - gofmt -l cmd/ internal/ | tee fmt-report.txt
+    - |
+      if [ -s fmt-report.txt ]; then
+        echo "❌ Code is not formatted. Run 'make fmt' locally."
+        cat fmt-report.txt
+        exit 1
+      fi
+    - echo "✅ Code is properly formatted"
+  allow_failure: false
+
+go-vet:
+  extends: .go-job
+  stage: lint
+  script:
+    - echo "🔍 Running go vet..."
+    - go vet ./...
+    - echo "✅ go vet passed"
+  allow_failure: false
+
+#############################################
+# STAGE: TEST
+#############################################
+
+unit-tests:
+  extends: .go-job
+  stage: test
+  script:
+    - echo "🧪 Running unit tests..."
+    - go test -v -coverprofile=coverage.out -covermode=atomic ./...
+    - go tool cover -func=coverage.out | tee coverage.txt
+    - echo "📊 Test coverage report generated"
+  coverage: '/total:\s+\(statements\)\s+(\d+\.\d+)%/'
+  artifacts:
+    paths:
+      - coverage.out
+      - coverage.txt
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.out
+    expire_in: 1 week
+
+test-integration:
+  extends: .go-job
+  stage: test
+  script:
+    - echo "🔌 Running integration tests..."
+    - go test -v -tags=integration ./...
+  allow_failure: true
+
+#############################################
+# STAGE: BUILD
+#############################################
+
+build-binary:
+  extends: .go-job
+  stage: build
+  script:
+    - echo "🏗️  Building FootDB binary..."
+    - mkdir -p bin/
+    - go build -v -ldflags="-s -w -X main.Version=${CI_COMMIT_SHORT_SHA} -X main.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o bin/${BINARY_NAME} cmd/server/main.go
+    - ls -lh bin/
+    - test -x bin/${BINARY_NAME} && echo "✅ Binary built successfully" || exit 1
+  artifacts:
+    paths:
+      - bin/${BINARY_NAME}
+    expire_in: 1 week
+
+smoke-test:
+  stage: build
+  image: alpine:latest
+  needs:
+    - job: build-binary
+      artifacts: true
+  script:
+    - echo "🔥 Running smoke test - checking if server starts..."
+    - apk add --no-cache curl
+    - ls -la bin/
+    - chmod +x bin/${BINARY_NAME}
+    - bin/${BINARY_NAME} &
+    - SERVER_PID=$!
+    - echo "Server started with PID $SERVER_PID"
+    - sleep 5
+    - echo "Testing /health endpoint..."
+    - curl --fail --retry 5 --retry-delay 2 http://localhost:8080/health || (kill $SERVER_PID 2>/dev/null; exit 1)
+    - echo "Testing /series endpoint..."
+    - curl --fail http://localhost:8080/series || (kill $SERVER_PID 2>/dev/null; exit 1)
+    - kill $SERVER_PID 2>/dev/null || true
+    - echo "✅ Smoke test passed - server starts and responds correctly"
+
+#############################################
+# STAGE: DEPLOY
+#############################################
+
+deploy-staging:
+  stage: deploy
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl openssh-client
+  script:
+    - echo "🚀 Deploying to STAGING environment..."
+    - echo "Server ${STAGING_SERVER}"
+    - echo "Deployment script placeholder - configure SSH deployment here"
+    - echo "✅ Deployment to staging completed"
+    - echo "🌐 Staging URL http://${STAGING_SERVER}:8080"
+  environment:
+    name: staging
+    url: http://staging.footdb.example.com
+    on_stop: stop-staging
+  only:
+    - develop
+  when: manual
+
+stop-staging:
+  stage: deploy
+  image: alpine:latest
+  script:
+    - echo "🛑 Stopping staging environment..."
+    # ssh ${STAGING_USER}@${STAGING_SERVER} "docker stop footdb-staging"
+  environment:
+    name: staging
+    action: stop
+  when: manual
+  only:
+    - develop
+
+#############################################
+# SCHEDULED JOBS
+#############################################
+
+nightly-tests:
+  extends: .go-job
+  stage: test
+  variables:
+    CGO_ENABLED: "1"
+  before_script:
+    - apk add --no-cache make git curl gcc musl-dev
+    - go version
+  script:
+    - echo "🌙 Running nightly test suite with race detector..."
+    - go test -v -race -count=10 ./...
+  only:
+    - schedules
+  allow_failure: true
+
+#############################################
+# RELEASE
+#############################################
+
+create-release:
+  stage: deploy
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl git
+  script:
+    - echo "📦 Creating release for tag ${CI_COMMIT_TAG}..."
+    - curl --request POST --header "PRIVATE-TOKEN:${GITLAB_TOKEN}" --data "name=Release ${CI_COMMIT_TAG}" --data "tag_name=${CI_COMMIT_TAG}" --data "description=Release FootDB ${CI_COMMIT_TAG}" "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases"
+    - echo "✅ Release created"
+  only:
+    - tags
+  when: manual
